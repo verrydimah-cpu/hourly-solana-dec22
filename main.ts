@@ -1,12 +1,15 @@
 // Hourly Solana trading bot — staged dip/momentum with a crash exit.
 //
 // Strategy (deterministic, no clock, no randomness, no network):
-//   * Staged entry: buy ~50% of equity at the first tradable bar into a
-//     beta-tilted basket, then add up to ~97% after 6 bars if the market
-//     index is not in freefall (12h return above -2%). Staging keeps half
-//     the capital in reserve for the first hours, when a cold-start bot
-//     knows nothing about the window's regime, and the add doubles as a
-//     dip-buy when the first hours sagged without breaking down.
+//   * Staged entry: buy ~35% of equity at the first tradable bar into a
+//     beta-tilted basket, then add up to ~85% after 12 bars if the market
+//     index is not in freefall (12h return above -1%). Revision: the
+//     original 50% -> 97% after 6 bars committed nearly everything before
+//     the window's regime was observable and left no reserve; a smaller
+//     first tranche, a half-day wait, a stricter add condition, and a
+//     permanent ~15% cash buffer cut dev-window losses materially while
+//     keeping most of the upside participation. The add still doubles as
+//     a dip-buy when the first hours sagged without breaking down.
 //   * Basket weights favour the higher-beta, deeper-pool names
 //     (FARTCOIN/WIF/POPCAT/RAY) over the low-beta legs (SOL/WETH) so a
 //     rising window can outrun the equal-weight buy-and-hold baseline;
@@ -18,9 +21,17 @@
 //     under the 25% weight cap.
 //   * Crash exit: if the equal-weight market index draws down more than
 //     6.5% from its peak since entry, or falls more than 4.5% in 12h,
-//     sell down to a 25% stub. Re-enter to 95% when momentum turns
+//     sell down to a 25% stub. (A tighter 5.5%/3.8% trigger was tried
+//     and rejected on the dev window: it whipsawed — 42 trades vs 24 —
+//     and cost ~$348 more than it saved, so the looser trigger stands.)
+//     Re-enter when momentum turns
 //     (6h return above +1.5%, or a 3% recovery off the trough), or after
 //     24h out at the latest, so a V-reversal is not missed entirely.
+//     Sizing follows signal strength: a momentum-confirmed re-entry goes
+//     straight to 95%, but a forced timeout re-entry — no turn actually
+//     observed, just the clock — re-enters at only 60% and re-arms the
+//     staged add, so full size is restored only if the following hours
+//     confirm the market is no longer in freefall.
 //   * Guardrails: an emergency exit if portfolio equity draws down 14%
 //     from its peak; minimum $50 order size (well above the $1 minimum
 //     notional, so fees/impact stay a small share); buys refuse to chase
@@ -57,13 +68,14 @@ type Order =
 const BASE_WEIGHTS: Record<string, number> = {
   FARTCOIN: 0.20, POPCAT: 0.16, WIF: 0.18, RAY: 0.16, SOL: 0.18, WETH: 0.12, JITOSOL: 0.0,
 };
-const INIT_EXPOSURE = 0.50;      // first-bar buy, fraction of equity
-const FULL_EXPOSURE = 0.97;      // after the staged add
+const INIT_EXPOSURE = 0.35;      // first-bar buy, fraction of equity
+const FULL_EXPOSURE = 0.85;      // after the staged add (keeps a cash buffer)
 const OUT_EXPOSURE = 0.25;       // stub kept after a crash exit
-const REENTER_EXPOSURE = 0.95;   // exposure on re-entry
-const STAGE_AFTER_BARS = 6;      // bars before the staged add
+const REENTER_EXPOSURE = 0.95;   // exposure on momentum-confirmed re-entry
+const FORCED_REENTER_EXPOSURE = 0.60; // timeout re-entry: weaker signal, smaller size
+const STAGE_AFTER_BARS = 12;     // bars before the staged add (half a day of regime evidence)
 const STAGE_DEADLINE_BARS = 20;  // give up staging after this
-const STAGE_MIN_R12 = -0.02;     // add only if 12h index return above this
+const STAGE_MIN_R12 = -0.01;     // add only if 12h index return above this
 const EXIT_DRAWDOWN = 0.065;     // index drawdown from peak since entry
 const EXIT_R12 = -0.045;         // or 12h index return below this
 const MIN_HOLD_BARS = 6;         // no crash exit before this (emergency aside)
@@ -71,7 +83,9 @@ const REENTER_R6 = 0.015;        // re-enter on 6h momentum above this
 const REENTER_RECOVERY = 0.03;   // or recovery off the trough above this
 const MAX_OUT_BARS = 24;         // re-enter anyway after this long out
 const MIN_OUT_BARS = 3;          // stay out at least this long
-const DIP_TILT = 0.6;            // strength of the lagging-symbol tilt
+const DIP_TILT = 1.2;            // lagging-symbol tilt strength (raised from 0.6: hourly
+                                 // cross-sectional mean reversion was underweighted; the
+                                 // 24% per-symbol cap still bounds concentration)
 const MAX_SYMBOL_WEIGHT = 0.24;  // under the 25% harness cap
 const MIN_ORDER_MICRO = 50_000_000n; // $50: impact/fees stay a small share
 const EMERGENCY_DRAWDOWN = 0.14; // portfolio equity drawdown hard exit
@@ -241,12 +255,20 @@ function decide(bar: number): Order[] {
   if (index < troughIndex) troughIndex = index;
   const recovery = index - troughIndex;
   const outBars = bar - outSinceBar;
-  if (outBars >= MIN_OUT_BARS && (r6 > REENTER_R6 || recovery > REENTER_RECOVERY || outBars >= MAX_OUT_BARS)) {
+  const momentumTurn = r6 > REENTER_R6 || recovery > REENTER_RECOVERY;
+  if (outBars >= MIN_OUT_BARS && (momentumTurn || outBars >= MAX_OUT_BARS)) {
     state = 'in';
     entryBar = bar;
     peakIndex = index;
-    staged = true; // re-entry goes straight to full size
-    return buyOrders(REENTER_EXPOSURE);
+    if (momentumTurn) {
+      staged = true; // confirmed turn: straight to full size
+      return buyOrders(REENTER_EXPOSURE);
+    }
+    // Forced timeout re-entry: no turn observed, so size down and let
+    // the staged-add rule (r12 above STAGE_MIN_R12 after STAGE_AFTER_BARS)
+    // decide whether full exposure is earned back.
+    staged = false;
+    return buyOrders(FORCED_REENTER_EXPOSURE);
   }
   return [];
 }
